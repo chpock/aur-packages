@@ -129,11 +129,11 @@ than the private archive, so only that rule is replaced by the mandatory isolate
 `uv pip check` and application smoke tests. Dependencies of optional library test,
 compilation and integration helpers are not included unless the selected runtime
 requires them. Reevaluate the exception if Namcap gains private-environment support.
-SciPy's known stale wheel RUNPATH is removed narrowly in `PKGBUILD`; other ELF
-paths remain subject to Namcap. Native SciPy operations are covered by smoke tests.
-For changes to the launch path or service wiring, additionally test the installed
-CLI against a small local Git repository, its real API/MCP endpoints, and the
-packaged dashboard as an unprivileged user with a fresh HOME.
+The archive smoke tests exercise writing and searching the built-in vector
+index. ELF paths remain subject to Namcap. For changes to the launch path or
+service wiring, additionally test the installed CLI against a small local Git
+repository, its real API/MCP endpoints, and the packaged dashboard as an
+unprivileged user with a fresh HOME.
 
 The installed integration runner is deliberately separate from the pre-install
 archive hook. Inside a disposable container with the package installed, use a
@@ -154,3 +154,10 @@ disable that authentication boundary. After reinstalling and removing the packag
 run the same file with system Python and `--removed` to check that all saved user
 state content, ownership and permissions were preserved. Never run these
 installation/removal trials on the host.
+
+For upgrades that still support the 0.62 LanceDB format, test the conversion
+with the real packages. In a disposable container, install 0.62.0 with pacman
+and run `/usr/lib/repowise/bin/python tests/repowise_index_upgrade.py --create
+"$HOME/upgrade-fixture"` as a normal user. Install the candidate over 0.62.0,
+then repeat the test without `--create` as the same user. It searches the saved
+vectors without recomputing embeddings.

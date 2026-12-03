@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 
 
 PREFIX = Path('/usr/lib/repowise')
+FIXTURE_LATEST = '999.0.0'
 
 
 def run(*arguments, cwd, input=None):
@@ -84,12 +85,21 @@ async def check_mcp(repository):
                 await client.initialize()
                 tools = await client.list_tools()
                 assert 'get_symbol' in {tool.name for tool in tools.tools}
-                result = await client.call_tool('get_symbol', {'symbol_id': 'maths.py::sum_values'})
-                assert not result.isError, result
-                text = '\n'.join(item.text for item in result.content if item.type == 'text')
-                assert 'return left + right' in text, text
-                (repository.parent / 'mcp-response.json').write_text(result.model_dump_json(indent=2))
-                return len(tools.tools)
+                deadline = time.monotonic() + 10
+                while True:
+                    result = await client.call_tool('get_symbol', {'symbol_id': 'maths.py::sum_values'})
+                    assert not result.isError, result
+                    text = '\n'.join(item.text for item in result.content if item.type == 'text')
+                    assert 'return left + right' in text, text
+                    structured = result.structuredContent
+                    assert structured is not None, result
+                    if notice := structured['result']['_meta'].get('newer_release'):
+                        assert f'{FIXTURE_LATEST} is available' in notice, notice
+                        (repository.parent / 'mcp-response.json').write_text(result.model_dump_json(indent=2))
+                        return len(tools.tools), notice
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f'Missing MCP upgrade advisory: {structured}')
+                    await asyncio.sleep(0.2)
 
 
 def main():
@@ -141,11 +151,18 @@ def main():
         '--embedder', 'mock', '--no-editor-setup', cwd=repository)
     for command in ('repowise-augment', 'repowise-rewrite'):
         run(command, cwd=repository, input='{}')
-    tool_count = asyncio.run(check_mcp(repository))
+    assert 'sudo pacman -R repowise' in run('repowise', 'uninstall', '--dry-run', cwd=repository)
+    # Use a known newer release without contacting PyPI.
+    updates = Path.home() / '.repowise' / 'update-check.json'
+    updates.parent.mkdir(exist_ok=True)
+    updates.write_text(json.dumps({'checked_at': time.time(), 'latest_version': FIXTURE_LATEST}))
+    tool_count, mcp_notice = asyncio.run(check_mcp(repository))
     log = (repository.parent / 'serve.log').open('w')
+    # The CLI only prints release advisories in terminal mode.
     server = subprocess.Popen(['repowise', 'serve', '--host', '0.0.0.0', '--port', '7337',
                                '--ui-port', '3000', '--no-open', '--refresh-ui'],
-                              cwd=repository, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+                              cwd=repository, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                              env=dict(os.environ, FORCE_COLOR='1'))
     try:
         repositories = json.loads(wait_ready(server, 7337, '/api/repos'))
         indexed = next(repo for repo in repositories if Path(repo['local_path']) == repository)
@@ -160,7 +177,10 @@ def main():
         assert b'/_next/static/' in html
         assert json.loads(request(3000, '/api/repos')) == repositories
         meta = json.loads(request(3000, '/api/meta/version'))
-        assert 'AUR' in json.dumps(meta), meta
+        assert meta['latest_version'] == FIXTURE_LATEST, meta
+        command = meta['upgrade_command']
+        assert 'AUR' in command and 'pip' not in command, meta
+        assert f'`{command}`' in mcp_notice and 'pip install' not in mcp_notice, mcp_notice
         assert not (Path.home() / '.repowise/web').exists()
         report = {'version': version, 'repository_id': repo_id, 'stats': stats,
                   'mcp_tools': tool_count, 'packaged_files': len(before), 'api_proxy': True}
@@ -180,6 +200,11 @@ def main():
                 server.wait()
                 raise
         log.close()
+    from rich.text import Text  # pyright: ignore[reportMissingImports]
+
+    serve_output = Text.from_ansi((repository.parent / 'serve.log').read_text()).plain
+    assert f'{FIXTURE_LATEST} is available' in serve_output, serve_output
+    assert f'Upgrade: {command}' in ' '.join(serve_output.split()), serve_output
     assert payload_snapshot() == before, 'Installed application mutated its payload'
     assert not (Path.home() / '.repowise/web').exists()
     expected.write_text(json.dumps(userdata_snapshot(repository), indent=2))

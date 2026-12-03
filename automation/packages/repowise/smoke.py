@@ -4,6 +4,8 @@
 # These imports belong to the package-private runtime, not the repository Python.
 # pyright: reportMissingImports=false
 
+import asyncio
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -21,71 +23,89 @@ class DistributionRuntimeTests(unittest.TestCase):
         matches = QueryCursor(query).matches(tree.root_node)
         self.assertEqual(matches[0][1]['name'][0].text, b'value')
 
-    def test_numpy_scipy_and_vector_store_imports(self):
-        import numpy
-        from scipy import sparse
-        from repowise.core.persistence.vector_store import LanceDBVectorStore
+    def test_vector_index_writes_and_searches(self):
+        from repowise.core.persistence.vector_store import NumpyVectorStore
 
-        self.assertEqual((sparse.eye(2) @ numpy.array([3, 4])).tolist(), [3, 4])
-        self.assertTrue(callable(LanceDBVectorStore))
+        class Embedder:
+            dimensions = 3
 
-    def test_embedding_failure_recommends_aur_repair_only_for_lancedb(self):
-        from repowise.cli.providers.vector_store import embed_failure_message
+        async def exercise(path):
+            store = NumpyVectorStore(path, Embedder())
+            await store.upsert_vectors([
+                ('apples', [1, 0, 0], {'target_path': 'apples.py'}),
+                ('pears', [0, 1, 0], {'target_path': 'pears.py'}),
+            ])
+            await store.close()
+            store = NumpyVectorStore(path, Embedder())
+            try:
+                hits = await store.search_by_vector([0, 1, 0], limit=2)
+                self.assertEqual([hit.page_id for hit in hits], ['pears', 'apples'])
+                self.assertEqual(hits[0].target_path, 'pears.py')
+            finally:
+                await store.close()
 
-        message = embed_failure_message('fastembed', 1)
-        self.assertIsNotNone(message)
-        self.assertNotIn('pip install', message)
-        self.assertRegex(
-            message,
-            r'(?i)\brepowise reindex\.\s+only when that warning names LanceDB as missing or broken:\s+'
-            r'reinstall the repowise AUR package\b',
-        )
+        with tempfile.TemporaryDirectory() as temporary:
+            asyncio.run(exercise(Path(temporary) / 'vectors'))
 
-    def test_scipy_special_and_linear_algebra_execute(self):
-        from scipy import linalg
-        from scipy.special import cython_special
-
-        self.assertAlmostEqual(cython_special.gamma(5.0), 24.0)
-        self.assertAlmostEqual(linalg.det([[1.0, 2.0], [3.0, 4.0]]), -2.0)
-
-    def test_refresh_uses_system_assets_without_a_download(self):
+    def test_serve_selects_only_packaged_assets(self):
+        from repowise.cli import __version__
         from repowise.cli.commands.serve_cmd import _frontend, _web_assets
 
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            (root / 'server.js').write_text('packaged dashboard')
-            with patch.object(_frontend, '_SYSTEM_WEB_DIR', root), \
-                    patch.object(_web_assets, '_download_web', side_effect=AssertionError('unexpected download')):
+            home = Path(temporary) / 'home'
+            cache = home / '.repowise' / 'web'
+            cache.mkdir(parents=True)
+            cached_server = cache / 'server.js'
+            cached_server.write_text('unmanaged bundle')
+            marker = cache / '.version'
+            marker.write_text(__version__)
+            web = Path(temporary) / 'web'
+            web.mkdir()
+            bundle = web / 'server.js'
+            bundle.touch()
+            with (patch('sys.prefix', temporary),
+                  patch.dict(os.environ, {'HOME': str(home)}),
+                  patch.object(_web_assets, '_WEB_CACHE_DIR', cache),
+                  patch.object(_web_assets, '_MARKER_FILE', marker),
+                  patch.object(_web_assets, '_node_available', return_value='/usr/bin/node'),
+                  patch.object(_frontend, '_node_is_usable', return_value=True),
+                  patch.object(_web_assets, '_download_web', side_effect=AssertionError('unexpected download')),
+                  patch.object(_frontend.subprocess, 'Popen') as start):
                 for refresh in (False, True):
                     with self.subTest(refresh=refresh):
-                        self.assertEqual(_frontend._resolve_web_bundle(refresh), (True, None))
-                (root / 'server.js').unlink()
-                self.assertEqual(_frontend._resolve_web_bundle(False), (False, None))
-
-    def test_frontend_uses_system_directory_and_matching_api_host(self):
-        from repowise.cli.commands.serve_cmd import _frontend
-
-        with patch.object(_frontend.subprocess, 'Popen') as start:
-            _frontend._start_frontend('/usr/bin/node', 7337, 3000, host='127.0.0.1')
-        arguments = start.call_args
-        self.assertEqual(arguments.args[0], ['/usr/bin/node', '/usr/lib/repowise/web/server.js'])
-        self.assertEqual(arguments.kwargs['cwd'], '/usr/lib/repowise/web')
-        self.assertEqual(arguments.kwargs['env']['HOSTNAME'], '127.0.0.1')
-        self.assertEqual(arguments.kwargs['env']['REPOWISE_API_URL'], 'http://localhost:7337')
+                        start.reset_mock()
+                        self.assertIs(_frontend._launch_web_ui('127.0.0.1', 7337, 3000, refresh_ui=refresh),
+                                      start.return_value)
+                        start.assert_called_once()
+                        arguments = start.call_args
+                        self.assertEqual(arguments.args[0], ['/usr/bin/node', str(bundle)])
+                        self.assertEqual(arguments.kwargs['cwd'], str(web))
+                        self.assertEqual(arguments.kwargs['env']['HOSTNAME'], '127.0.0.1')
+                        self.assertEqual(arguments.kwargs['env']['PORT'], '3000')
+                        self.assertEqual(arguments.kwargs['env']['REPOWISE_API_URL'], 'http://localhost:7337')
+                bundle.unlink()
+                start.reset_mock()
+                for refresh in (False, True):
+                    with self.subTest(missing=True, refresh=refresh):
+                        self.assertIsNone(_frontend._launch_web_ui('127.0.0.1', 7337, 3000, refresh_ui=refresh))
+                start.assert_not_called()
+            self.assertEqual(cached_server.read_text(), 'unmanaged bundle')
 
     def test_upgrade_and_uninstall_hints_preserve_package_ownership(self):
-        from repowise.cli.update_check import suggest_update_command
-        from repowise.cli.uninstall.inventory import _package_uninstall_hint
-        from repowise.server.routers.meta import _UPGRADE_COMMAND
+        from repowise.cli.update_check import get_cli_update_check
+        from repowise.cli.uninstall.inventory import build_plan
+        from repowise.core.upgrade.release import running_upgrade_command
 
-        for executable in ('/usr/bin/repowise', '/usr/lib/repowise/bin/repowise', None):
-            command, _ = suggest_update_command(executable, '/usr/lib/repowise/bin/python')
-            self.assertIn('AUR', command)
-            self.assertNotIn('pip', command)
-        with patch('sys.prefix', '/usr/lib/repowise'):
-            self.assertEqual(_package_uninstall_hint(), 'sudo pacman -R repowise')
-        self.assertIn('AUR', _UPGRADE_COMMAND)
-        self.assertNotIn('pip', _UPGRADE_COMMAND)
+        with (patch('sys.prefix', '/usr/lib/repowise'),
+              patch('repowise.cli.update_check.fetch_latest_version', return_value=('999.0.0', None)),
+              tempfile.TemporaryDirectory() as temporary):
+            check = get_cli_update_check()
+            self.assertTrue(check.update_available)
+            self.assertIn('AUR', check.suggested_command)
+            self.assertNotIn('pip', check.suggested_command)
+            self.assertEqual(running_upgrade_command(), check.suggested_command)
+            self.assertTrue(any('sudo pacman -R repowise' in line
+                                for line in build_plan(Path(temporary)).advisories))
 
     def test_packaged_analysis_and_agent_resources_are_present(self):
         from importlib.resources import files
