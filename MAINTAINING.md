@@ -122,6 +122,12 @@ READMEs are retained too, since bundled native libraries list their licenses the
 A mismatched package name/version stops collection rather than copying another
 version's notices.
 
+The source patch changes only how `serve` selects the bundled dashboard and
+what its help says about it.
+Repowise's install, upgrade, and uninstall hints remain as written upstream
+and may suggest pip or uv.
+Use pacman and your usual AUR build tools to manage this package instead.
+
 `automation/packages/repowise/check.py` verifies the archive's payload and runs
 `smoke.py` with its extracted private interpreter before trial installation.
 Namcap's `pydepends` rule resolves imports against global system packages rather

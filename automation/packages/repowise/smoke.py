@@ -91,22 +91,6 @@ class DistributionRuntimeTests(unittest.TestCase):
                 start.assert_not_called()
             self.assertEqual(cached_server.read_text(), 'unmanaged bundle')
 
-    def test_upgrade_and_uninstall_hints_preserve_package_ownership(self):
-        from repowise.cli.update_check import get_cli_update_check
-        from repowise.cli.uninstall.inventory import build_plan
-        from repowise.core.upgrade.release import running_upgrade_command
-
-        with (patch('sys.prefix', '/usr/lib/repowise'),
-              patch('repowise.cli.update_check.fetch_latest_version', return_value=('999.0.0', None)),
-              tempfile.TemporaryDirectory() as temporary):
-            check = get_cli_update_check()
-            self.assertTrue(check.update_available)
-            self.assertIn('AUR', check.suggested_command)
-            self.assertNotIn('pip', check.suggested_command)
-            self.assertEqual(running_upgrade_command(), check.suggested_command)
-            self.assertTrue(any('sudo pacman -R repowise' in line
-                                for line in build_plan(Path(temporary)).advisories))
-
     def test_packaged_analysis_and_agent_resources_are_present(self):
         from importlib.resources import files
         from repowise.cli.augment_hook import main as augment
@@ -116,9 +100,8 @@ class DistributionRuntimeTests(unittest.TestCase):
         self.assertTrue(callable(rewrite))
         self.assertTrue(any(files('repowise.core.ingestion').joinpath('queries').iterdir()))
         self.assertTrue(any(files('repowise.core.generation').joinpath('templates').iterdir()))
-        prompt = files('repowise.cli.agent_targets').joinpath('_data/codex_prompts/repowise-doctor.md').read_text()
-        self.assertIn('AUR package', prompt)
-        self.assertNotIn('pip install', prompt)
+        prompt = files('repowise.cli.agent_targets').joinpath('_data/codex_prompts/repowise-doctor.md')
+        self.assertTrue(prompt.read_text(encoding='utf-8').strip())
 
 
 if __name__ == '__main__':

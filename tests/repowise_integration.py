@@ -151,7 +151,8 @@ def main():
         '--embedder', 'mock', '--no-editor-setup', cwd=repository)
     for command in ('repowise-augment', 'repowise-rewrite'):
         run(command, cwd=repository, input='{}')
-    assert 'sudo pacman -R repowise' in run('repowise', 'uninstall', '--dry-run', cwd=repository)
+    uninstall = json.loads(run('repowise', 'uninstall', '--dry-run', '--format', 'json', cwd=repository))
+    assert uninstall['dry_run'] and uninstall['plan']['items'] and uninstall['plan']['advisories'], uninstall
     # Use a known newer release without contacting PyPI.
     updates = Path.home() / '.repowise' / 'update-check.json'
     updates.parent.mkdir(exist_ok=True)
@@ -179,8 +180,8 @@ def main():
         meta = json.loads(request(3000, '/api/meta/version'))
         assert meta['latest_version'] == FIXTURE_LATEST, meta
         command = meta['upgrade_command']
-        assert 'AUR' in command and 'pip' not in command, meta
-        assert f'`{command}`' in mcp_notice and 'pip install' not in mcp_notice, mcp_notice
+        assert command, meta
+        assert f'`{command}`' in mcp_notice, mcp_notice
         assert not (Path.home() / '.repowise/web').exists()
         report = {'version': version, 'repository_id': repo_id, 'stats': stats,
                   'mcp_tools': tool_count, 'packaged_files': len(before), 'api_proxy': True}
