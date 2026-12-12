@@ -56,8 +56,11 @@ def is_upgrade(current, available):
 
 def checked_version(output, pkgbase):
     events = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
-    if any(event.get("level") in ("error", "critical") for event in events):
-        raise ValueError("nvchecker reported an error")
+    failure_levels = {"error", "critical"}
+    if any(event.get("level") in failure_levels for event in events):
+        diagnostics = [": ".join(str(event[field]) for field in ("event", "error") if event.get(field))
+                       for event in events if event.get("level") in failure_levels | {"warning"}]
+        raise ValueError(f"nvchecker failed for {pkgbase}:\n" + "\n".join(filter(None, diagnostics)))
     versions = [event["version"] for event in events
                 if event.get("name") == pkgbase and event.get("event") == "updated"]
     if len(versions) != 1:
@@ -76,10 +79,10 @@ def detect_version(config, pkgbase):
             keyfile.write_text("[keys]\ngithub = " + json.dumps(token) + "\n")
             keyfile.chmod(0o600)
             content += "\n[__config__]\nkeyfile = " + json.dumps(str(keyfile)) + "\n"
-        config = directory / "nvchecker.toml"
-        config.write_text(content)
-        result = subprocess.run(["nvchecker", "-c", str(config), "--logger=json"],
-                                text=True, capture_output=True, check=True)
+        runtime_config = directory / "nvchecker.toml"
+        runtime_config.write_text(content)
+        result = subprocess.run(["nvchecker", "-c", str(runtime_config), "--logger=json"],
+                                cwd=config.parent, text=True, capture_output=True, check=True)
         return checked_version(result.stdout + "\n" + result.stderr, pkgbase)
 
 

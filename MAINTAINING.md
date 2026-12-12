@@ -16,6 +16,10 @@ support.
 2. Add `automation/packages/another-package/nvchecker.toml` containing exactly
    one `[another-package]` source. Filter and normalize upstream versions to
    the PKGBUILD's `pkgver`.
+   For package-specific version lookups, an nvchecker `cmd` source can run a script next to the configuration.
+   The automation runs the command from the directory containing its `nvchecker.toml`.
+   Print only the normalized version on success; on failure, write the reason to stderr and exit nonzero.
+   With nvchecker 2.22, the entire command must finish within 60 seconds.
 3. Copy an existing package workflow to `.github/workflows/another-package.yml`;
    change its name, pkgbase, package paths, and schedule. The shared workflow
    does not need changing for an already-supported update method.

@@ -50,6 +50,22 @@ class VersionTests(unittest.TestCase):
             with self.subTest(events=events), self.assertRaises(ValueError):
                 package.checked_version("\n".join(map(json.dumps, events)), "demo")
 
+    def test_nvchecker_error_keeps_the_checkers_diagnostic(self):
+        output = "\n".join(map(json.dumps, [
+            {"level": "warning", "event": "include_regex matched no versions", "name": "demo"},
+            {"level": "error", "event": "no-result", "name": "demo", "error": "no version returned"},
+        ]))
+        with self.assertRaisesRegex(ValueError, r"(?s)demo.*include_regex matched no versions.*no version returned"):
+            package.checked_version(output, "demo")
+
+    def test_nvchecker_source_command_keeps_its_failure_reason(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "nvchecker.toml"
+            config.write_text('[demo]\nsource = "cmd"\ncmd = "sh find-release.sh"\n')
+            (config.parent / "find-release.sh").write_text("echo 'GitHub release page 2: HTTP 503' >&2\nexit 1\n")
+            with self.assertRaisesRegex(ValueError, r"(?s)demo.*GitHub release page 2: HTTP 503"):
+                package.detect_version(config, "demo")
+
     def test_srcinfo_identity_and_pkgbase_path(self):
         self.assertEqual(package.srcinfo_version("pkgbase = demo\npkgver = 1\n", "demo"), "1")
         for metadata in ("pkgbase = wrong\npkgver = 1\n", "pkgbase = demo\n",
