@@ -5,11 +5,9 @@
 # pyright: reportMissingImports=false
 
 import asyncio
-import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
 
 
 class DistributionRuntimeTests(unittest.TestCase):
@@ -22,6 +20,32 @@ class DistributionRuntimeTests(unittest.TestCase):
         query = Query(language, '(function_definition declarator: (function_declarator declarator: (identifier) @name)) @function')
         matches = QueryCursor(query).matches(tree.root_node)
         self.assertEqual(matches[0][1]['name'][0].text, b'value')
+
+    def test_packaged_grammars_parse_without_downloads(self):
+        from unittest.mock import patch
+
+        from repowise.core.ingestion.parser.grammars import _get_language, get_embedded_grammar
+        from tree_sitter import Parser
+
+        snippets = {
+            'apex': 'public class Hello {}',
+            'cobol': '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. HELLO.\n'
+                     '       PROCEDURE DIVISION.\n           STOP RUN.\n',
+            'perl': 'print "Hello";',
+            'soql': 'SELECT Id FROM Account',
+            'sosl': 'FIND {hello} IN ALL FIELDS RETURNING Account(Id)',
+            'tcl': 'puts "Hello"\n',
+        }
+        # Select Repowise's own bundled-cache path, never a pre-staged or user cache.
+        with patch.dict('os.environ', {'REPOWISE_OFFLINE': '1'}):
+            import os
+            os.environ.pop('REPOWISE_GRAMMAR_DIR', None)
+            for name, code in snippets.items():
+                with self.subTest(language=name):
+                    loader = get_embedded_grammar if name in ('soql', 'sosl') else _get_language
+                    language = loader(name)
+                    self.assertIsNotNone(language, 'Packaged grammar not available offline')
+                    self.assertFalse(Parser(language).parse(code.encode()).root_node.has_error)
 
     def test_vector_index_writes_and_searches(self):
         from repowise.core.persistence.vector_store import NumpyVectorStore
@@ -46,50 +70,6 @@ class DistributionRuntimeTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             asyncio.run(exercise(Path(temporary) / 'vectors'))
-
-    def test_serve_selects_only_packaged_assets(self):
-        from repowise.cli import __version__
-        from repowise.cli.commands.serve_cmd import _frontend, _web_assets
-
-        with tempfile.TemporaryDirectory() as temporary:
-            home = Path(temporary) / 'home'
-            cache = home / '.repowise' / 'web'
-            cache.mkdir(parents=True)
-            cached_server = cache / 'server.js'
-            cached_server.write_text('unmanaged bundle')
-            marker = cache / '.version'
-            marker.write_text(__version__)
-            web = Path(temporary) / 'web'
-            web.mkdir()
-            bundle = web / 'server.js'
-            bundle.touch()
-            with (patch('sys.prefix', temporary),
-                  patch.dict(os.environ, {'HOME': str(home)}),
-                  patch.object(_web_assets, '_WEB_CACHE_DIR', cache),
-                  patch.object(_web_assets, '_MARKER_FILE', marker),
-                  patch.object(_web_assets, '_node_available', return_value='/usr/bin/node'),
-                  patch.object(_frontend, '_node_is_usable', return_value=True),
-                  patch.object(_web_assets, '_download_web', side_effect=AssertionError('unexpected download')),
-                  patch.object(_frontend.subprocess, 'Popen') as start):
-                for refresh in (False, True):
-                    with self.subTest(refresh=refresh):
-                        start.reset_mock()
-                        self.assertIs(_frontend._launch_web_ui('127.0.0.1', 7337, 3000, refresh_ui=refresh),
-                                      start.return_value)
-                        start.assert_called_once()
-                        arguments = start.call_args
-                        self.assertEqual(arguments.args[0], ['/usr/bin/node', str(bundle)])
-                        self.assertEqual(arguments.kwargs['cwd'], str(web))
-                        self.assertEqual(arguments.kwargs['env']['HOSTNAME'], '127.0.0.1')
-                        self.assertEqual(arguments.kwargs['env']['PORT'], '3000')
-                        self.assertEqual(arguments.kwargs['env']['REPOWISE_API_URL'], 'http://localhost:7337')
-                bundle.unlink()
-                start.reset_mock()
-                for refresh in (False, True):
-                    with self.subTest(missing=True, refresh=refresh):
-                        self.assertIsNone(_frontend._launch_web_ui('127.0.0.1', 7337, 3000, refresh_ui=refresh))
-                start.assert_not_called()
-            self.assertEqual(cached_server.read_text(), 'unmanaged bundle')
 
     def test_packaged_analysis_and_agent_resources_are_present(self):
         from importlib.resources import files

@@ -33,7 +33,7 @@ jobs:
     steps:
       - name: Install build tools
         run: |
-          pacman -Syu --noconfirm --needed git python nvchecker pyalpm pacman-contrib namcap sudo
+          pacman -Syu --noconfirm --needed git python python-packaging nvchecker pyalpm pacman-contrib namcap sudo
           useradd -m builder
           echo 'builder ALL=(root) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

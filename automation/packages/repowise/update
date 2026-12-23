@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Refresh the recipe and the platform wheel required by the tagged app."""
+
+import json
+from pathlib import Path
+import re
+import sys
+import tomllib
+from urllib.request import urlopen
+
+from packaging.requirements import Requirement
+from packaging.tags import sys_tags
+from packaging.utils import canonicalize_name, parse_wheel_filename
+from packaging.version import Version
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from package import bump_version, check_version
+
+
+NAME = 'repowise-grammars'
+
+
+def download(url):
+    with urlopen(url, timeout=30) as response:
+        return response.read()
+
+
+def pinned_grammar(project):
+    requirements = map(Requirement, project['project']['dependencies'])
+    matching = [req for req in requirements if canonicalize_name(req.name) == NAME
+                and (req.marker is None or req.marker.evaluate())]
+    if len(matching) == 1 and not matching[0].url and not matching[0].extras:
+        constraints = list(matching[0].specifier)
+        if len(constraints) == 1 and constraints[0].operator == '==' and '*' not in constraints[0].version:
+            return Version(constraints[0].version)
+    raise ValueError(f'Tag must pin exactly one applicable {NAME} version')
+
+
+def wheel_source(release, version):
+    compatible = {tag for tag in sys_tags() if re.fullmatch(r'manylinux\w*_x86_64', tag.platform)}
+    matches = []
+    for entry in release['urls']:
+        if entry['packagetype'] != 'bdist_wheel':
+            continue
+        filename = entry['filename']
+        name, actual_version, _, tags = parse_wheel_filename(filename)
+        if name == NAME and actual_version == version and tags & compatible:
+            yanked = entry.get('yanked')
+            if not isinstance(yanked, bool):
+                raise ValueError(f'Invalid yank status for {filename}')
+            if yanked:
+                continue
+            matches.append(entry)
+    if len(matches) != 1:
+        raise ValueError(f'Expected one compatible Linux x86_64 wheel for {NAME} {version}, found {len(matches)}')
+    entry = matches[0]
+    url, digest = entry['url'], entry['digests']['sha256']
+    if (not re.fullmatch(r'[A-Za-z0-9_.+-]+\.whl', entry['filename'])
+            or not re.fullmatch(r'https://files\.pythonhosted\.org/packages/(?:[0-9a-f]+/)+'
+                                + re.escape(entry['filename']), url)
+            or not re.fullmatch(r'[0-9a-f]{64}', digest)):
+        raise ValueError(f'Invalid download URL or SHA-256 for {NAME} {version}')
+    return url, digest
+
+
+def update(directory, version, *, fetch=download):
+    check_version(version)
+    project_url = f'https://raw.githubusercontent.com/repowise-dev/repowise/v{version}/pyproject.toml'
+    grammar = pinned_grammar(tomllib.loads(fetch(project_url).decode()))
+    url, digest = wheel_source(json.loads(fetch(f'https://pypi.org/pypi/{NAME}/{grammar}/json')), grammar)
+    path = directory / 'PKGBUILD'
+    recipe = bump_version(path.read_text(), version)
+    for field, value in (('_grammars_url', url), ('_grammars_sha256', digest)):
+        recipe, count = re.subn(rf"(?m)^{field}='[^']+'$", f"{field}='{value}'", recipe)
+        if count != 1:
+            raise ValueError(f'Expected one {field} assignment in {path}')
+    path.write_text(recipe)
+
+
+if __name__ == '__main__':
+    try:
+        update(Path(sys.argv[1]), sys.argv[2])
+    except (ValueError, KeyError, OSError) as error:
+        raise SystemExit(f'Repowise grammar update: {error}') from error

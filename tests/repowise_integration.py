@@ -2,14 +2,17 @@
 
 import argparse
 import asyncio
+from contextlib import contextmanager
 from datetime import timedelta
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
+import tarfile
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -17,6 +20,7 @@ from urllib.request import Request, urlopen
 
 
 PREFIX = Path('/usr/lib/repowise')
+WEB_BUNDLE = PREFIX / 'repowise-web.tar.gz'
 FIXTURE_LATEST = '999.0.0'
 
 
@@ -34,8 +38,9 @@ def digest(path):
 
 
 def payload_snapshot():
-    return {str(path.relative_to(PREFIX)): digest(path)
-            for path in PREFIX.rglob('*') if path.is_file()}
+    paths = [Path('/usr/bin/repowise'), *PREFIX.rglob('*'),
+             *Path('/usr/share/licenses/repowise').rglob('*')]
+    return {str(path): digest(path) for path in paths if path.is_file()}
 
 
 def userdata_snapshot(repository):
@@ -102,6 +107,27 @@ async def check_mcp(repository):
                     await asyncio.sleep(0.2)
 
 
+@contextmanager
+def running_server(repository, log_path, *flags):
+    # The CLI only prints release advisories in terminal mode.
+    with log_path.open('w') as log:
+        server = subprocess.Popen(['repowise', 'serve', '--host', '0.0.0.0', '--port', '7337',
+                                   '--ui-port', '3000', '--no-open', *flags],
+                                  cwd=repository, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                                  env=dict(os.environ, FORCE_COLOR='1'))
+        try:
+            yield server
+        finally:
+            if server.poll() is None:
+                os.killpg(server.pid, signal.SIGTERM)
+                try:
+                    server.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(server.pid, signal.SIGKILL)
+                    server.wait()
+                    raise
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repository', type=Path, help='new repository directory in a fresh disposable HOME')
@@ -125,7 +151,8 @@ def main():
     os.environ.update(DO_NOT_TRACK='1', NEXT_TELEMETRY_DISABLED='1', PYTHONDONTWRITEBYTECODE='1')
     before = payload_snapshot()
     try:
-        (PREFIX / 'web/.write-probe').write_text('must not succeed')
+        with WEB_BUNDLE.open('ab'):
+            pass
     except PermissionError:
         pass
     else:
@@ -140,11 +167,6 @@ def main():
     (repository / 'native.cpp').write_text('int bump(int value) { return value + 1; }\n')
     run('git', 'add', '.', cwd=repository)
     run('git', 'commit', '-m', 'add integration fixture', cwd=repository)
-    run('node', '-e',
-        'const sharp = require("/usr/lib/repowise/web/node_modules/sharp"); '
-        'sharp({create:{width:1,height:1,channels:4,background:"red"}}).png().toBuffer()'
-        '.then(data => { if (!data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) '
-        'process.exit(1); console.log("Sharp PNG bytes:", data.length); });', cwd=repository)
     version = run('repowise', '--version', cwd=repository).strip()
     run('repowise', '--help', cwd=repository)
     run('repowise', 'init', '.', '--yes', '--mode', 'standard', '--no-prose',
@@ -158,13 +180,24 @@ def main():
     updates.parent.mkdir(exist_ok=True)
     updates.write_text(json.dumps({'checked_at': time.time(), 'latest_version': FIXTURE_LATEST}))
     tool_count, mcp_notice = asyncio.run(check_mcp(repository))
-    log = (repository.parent / 'serve.log').open('w')
-    # The CLI only prints release advisories in terminal mode.
-    server = subprocess.Popen(['repowise', 'serve', '--host', '0.0.0.0', '--port', '7337',
-                               '--ui-port', '3000', '--no-open', '--refresh-ui'],
-                              cwd=repository, stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-                              env=dict(os.environ, FORCE_COLOR='1'))
-    try:
+    cache = Path.home() / '.repowise/web'
+    assert not cache.exists(), cache
+    with tarfile.open(WEB_BUNDLE, 'r:gz') as bundle:
+        entry = bundle.extractfile('./server.js')
+        assert entry is not None, 'Packaged server.js is not a file'
+        with entry:
+            server_digest = hashlib.sha256(entry.read()).hexdigest()
+    with running_server(repository, repository.parent / 'serve-cold.log') as server:
+        assert b'/_next/static/' in wait_ready(server, 3000, '/')
+        assert digest(cache / 'server.js') == server_digest
+    # A marker that survives startup but not extraction distinguishes a warm
+    # cache hit from a real --refresh-ui replacement.
+    marker = cache / 'integration-marker'
+    marker.touch()
+    with running_server(repository, repository.parent / 'serve-warm.log') as server:
+        assert b'/_next/static/' in wait_ready(server, 3000, '/')
+        assert marker.is_file()
+    with running_server(repository, repository.parent / 'serve.log', '--refresh-ui') as server:
         repositories = json.loads(wait_ready(server, 7337, '/api/repos'))
         indexed = next(repo for repo in repositories if Path(repo['local_path']) == repository)
         repo_id = indexed['id']
@@ -175,39 +208,32 @@ def main():
             symbols = json.loads(request(7337, f'/api/symbols?{query}'))
             assert any(symbol['name'] == name for symbol in symbols['items']), symbols
         html = wait_ready(server, 3000, '/')
-        assert b'/_next/static/' in html
+        script = re.search(rb'src="(/_next/static/[^"<>]+\.js)"', html)
+        assert script is not None, 'Dashboard HTML does not reference a JavaScript asset'
+        assert request(3000, script[1].decode()), 'Dashboard JavaScript asset is empty'
         assert json.loads(request(3000, '/api/repos')) == repositories
         meta = json.loads(request(3000, '/api/meta/version'))
         assert meta['latest_version'] == FIXTURE_LATEST, meta
         command = meta['upgrade_command']
         assert command, meta
         assert f'`{command}`' in mcp_notice, mcp_notice
-        assert not (Path.home() / '.repowise/web').exists()
+        assert not marker.exists(), 'Refresh did not replace the previous cache'
+        assert digest(cache / 'server.js') == server_digest
         report = {'version': version, 'repository_id': repo_id, 'stats': stats,
-                  'mcp_tools': tool_count, 'packaged_files': len(before), 'api_proxy': True}
+                  'mcp_tools': tool_count, 'packaged_files': len(before), 'api_proxy': True,
+                  'web_cache': {'cold_installs': 1, 'warm_hits': 1, 'refresh_installs': 1}}
         (repository.parent / 'api-response.json').write_text(json.dumps(report, indent=2))
         print(json.dumps(report), flush=True)
         if arguments.browser:
             (repository.parent / 'integration.pid').write_text(str(os.getpid()))
             print('READY_FOR_BROWSER', flush=True)
             signal.sigwait({signal.SIGUSR1})
-    finally:
-        if server.poll() is None:
-            os.killpg(server.pid, signal.SIGTERM)
-            try:
-                server.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(server.pid, signal.SIGKILL)
-                server.wait()
-                raise
-        log.close()
     from rich.text import Text  # pyright: ignore[reportMissingImports]
 
     serve_output = Text.from_ansi((repository.parent / 'serve.log').read_text()).plain
     assert f'{FIXTURE_LATEST} is available' in serve_output, serve_output
     assert f'Upgrade: {command}' in ' '.join(serve_output.split()), serve_output
     assert payload_snapshot() == before, 'Installed application mutated its payload'
-    assert not (Path.home() / '.repowise/web').exists()
     expected.write_text(json.dumps(userdata_snapshot(repository), indent=2))
     print('INSTALLED_INTEGRATION_PASSED; packaged payload unchanged', flush=True)
 

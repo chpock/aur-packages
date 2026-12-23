@@ -5,29 +5,44 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 
 COMMANDS = ('repowise', 'repowise-augment', 'repowise-rewrite')
+WEB_BUNDLE = 'usr/lib/repowise/repowise-web.tar.gz'
+WRAPPER_SOURCE = Path(__file__).resolve().parents[3] / 'repowise/repowise-launcher'
+
+
+def check_web_contents(bundle):
+    if not bundle.is_file() or bundle.is_symlink():
+        raise ValueError('Packaged dashboard archive is missing')
+    with tarfile.open(bundle, 'r:gz') as archive:
+        files = {member.name.removeprefix('./') for member in archive if member.isfile()}
+    for required in ('server.js', '.next/BUILD_ID', 'node_modules/next/package.json'):
+        if required not in files:
+            raise ValueError(f'Missing dashboard asset: {required}')
+    if not any(name.startswith('.next/static/') for name in files):
+        raise ValueError('Dashboard static assets are missing')
 
 
 def check_contents(root):
     root = Path(root).resolve()
+    wrapper = root / 'usr/bin/repowise'
+    if not wrapper.is_file() or wrapper.is_symlink() or not os.access(wrapper, os.X_OK):
+        raise ValueError('Invalid system wrapper: repowise')
+    if wrapper.read_bytes() != WRAPPER_SOURCE.read_bytes():
+        raise ValueError('Packaged repowise wrapper differs from the recipe')
     for command in COMMANDS:
         launcher = root / 'usr/bin' / command
         target = root / 'usr/lib/repowise/bin' / command
-        if not launcher.is_symlink() or launcher.resolve() != target:
+        if command != 'repowise' and (not launcher.is_symlink() or launcher.resolve() != target):
             raise ValueError(f'Invalid system launcher: {command}')
         if not target.is_file() or not os.access(target, os.X_OK):
             raise ValueError(f'Missing executable: {command}')
-        if target.read_bytes().splitlines()[0] != b'#!/usr/lib/repowise/bin/python':
+        if target.read_bytes().splitlines()[:1] != [b'#!/usr/lib/repowise/bin/python']:
             raise ValueError(f'Launcher does not use the private runtime: {command}')
-    web = root / 'usr/lib/repowise/web'
-    for required in ('server.js', '.next/BUILD_ID', 'node_modules/next/package.json'):
-        if not (web / required).is_file():
-            raise ValueError(f'Missing dashboard asset: {required}')
-    if not any((web / '.next/static').rglob('*.*')):
-        raise ValueError('Dashboard static assets are missing')
+    check_web_contents(root / WEB_BUNDLE)
     license_file = root / 'usr/share/licenses/repowise/LICENSE'
     if not license_file.is_file() or 'GNU AFFERO GENERAL PUBLIC LICENSE' not in license_file.read_text():
         raise ValueError('Repowise license is missing')
@@ -59,10 +74,19 @@ def check(archive):
                        env=environment, cwd=home, check=True)
         subprocess.run([str(python), str(Path(__file__).with_name('smoke.py').resolve())],
                        env=environment, cwd=home, check=True)
+        web = root / 'web'
+        with tarfile.open(root / WEB_BUNDLE, 'r:gz') as bundle:
+            bundle.extractall(web, filter='data')
+        # Namcap sees the outer package, not native modules in this archive.
+        subprocess.run(['node', '-e', '''
+const sharp = require('./node_modules/sharp');
+sharp({create:{width:1,height:1,channels:3,background:'red'}}).png().toBuffer()
+  .catch(error => { console.error(error); process.exitCode = 1; });
+'''], env=environment, cwd=web, check=True)
 
 
 if __name__ == '__main__':
     try:
         check(sys.argv[1])
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+    except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

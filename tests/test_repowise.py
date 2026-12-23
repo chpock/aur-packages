@@ -1,9 +1,11 @@
 import os
+import io
 import runpy
 from types import SimpleNamespace
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -79,8 +81,25 @@ class RepowiseWebLicenseTests(unittest.TestCase):
                 COLLECT(root / 'source', root / 'web', root / 'mismatch')
 
 
+class RepowiseLauncherTests(unittest.TestCase):
+    def test_wrapper_sets_packaged_source_and_preserves_arguments(self):
+        script = '''
+exec() { sh -c 'printf "%s\\0" "$REPOWISE_WEB_BUNDLE" "$@"' sh "$@"; }
+source "$1" "${@:2}"
+'''
+        arguments = ('serve', '--refresh-ui', '--host', '::1', 'argument with spaces')
+        result = subprocess.run(
+            ['bash', '-c', script, 'bash', str(ROOT / 'repowise/repowise-launcher'), *arguments],
+            env=dict(os.environ, REPOWISE_WEB_BUNDLE='https://example.invalid/'),
+            capture_output=True, check=True,
+        )
+        self.assertEqual(result.stdout.decode().split('\0'), [
+            '/usr/lib/repowise/repowise-web.tar.gz', '/usr/lib/repowise/bin/repowise', *arguments, '',
+        ])
+
+
 class RepowiseArchiveTests(unittest.TestCase):
-    def payload(self, root):
+    def payload(self, root, missing_web_entry=None):
         for command in CHECK.COMMANDS:
             target = root / 'usr/lib/repowise/bin' / command
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -88,14 +107,20 @@ class RepowiseArchiveTests(unittest.TestCase):
             target.chmod(0o755)
             launcher = root / 'usr/bin' / command
             launcher.parent.mkdir(parents=True, exist_ok=True)
-            launcher.symlink_to(f'../lib/repowise/bin/{command}')
+            if command == 'repowise':
+                launcher.write_bytes((ROOT / 'repowise/repowise-launcher').read_bytes())
+                launcher.chmod(0o755)
+            else:
+                launcher.symlink_to(f'../lib/repowise/bin/{command}')
         (root / 'usr/lib/repowise/bin/python').symlink_to(sys.executable)
-        web = root / 'usr/lib/repowise/web'
-        for name in ('server.js', '.next/BUILD_ID', '.next/static/chunks/app.js',
-                     'node_modules/next/package.json'):
-            path = web / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('fixture')
+        bundle = root / 'usr/lib/repowise/repowise-web.tar.gz'
+        with tarfile.open(bundle, 'w:gz') as archive:
+            for name in ('server.js', '.next/BUILD_ID', '.next/static/chunks/app.js',
+                         'node_modules/next/package.json'):
+                if name != missing_web_entry:
+                    member = tarfile.TarInfo(f'./{name}')
+                    member.size = len(b'fixture')
+                    archive.addfile(member, io.BytesIO(b'fixture'))
         license_file = root / 'usr/share/licenses/repowise/LICENSE'
         license_file.parent.mkdir(parents=True)
         license_file.write_text('GNU AFFERO GENERAL PUBLIC LICENSE\n')
@@ -105,7 +130,7 @@ class RepowiseArchiveTests(unittest.TestCase):
             notice.parent.mkdir(parents=True, exist_ok=True)
             notice.write_text('upstream copyright and license notice')
 
-    def test_complete_payload_has_three_private_runtime_launchers_and_system_ui(self):
+    def test_complete_payload_has_wrapper_private_runtime_and_web_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.payload(root)
@@ -130,24 +155,28 @@ class RepowiseArchiveTests(unittest.TestCase):
                 CHECK.check_contents(root)
 
     def test_missing_or_unsafe_payload_is_rejected(self):
-        mutations = ('launcher', 'executable', 'interpreter', 'dashboard', 'static', 'license')
+        mutations = ('launcher', 'dispatch', 'hook', 'executable', 'interpreter', 'archive', 'dashboard',
+                     'static', 'license')
         for mutation in mutations:
             with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                self.payload(root)
+                missing = {'dashboard': 'server.js', 'static': '.next/static/chunks/app.js'}.get(mutation)
+                self.payload(root, missing_web_entry=missing)
                 if mutation == 'launcher':
                     path = root / 'usr/bin/repowise'
                     path.unlink()
                     path.symlink_to('/usr/bin/python')
+                elif mutation == 'dispatch':
+                    (root / 'usr/bin/repowise').write_text('#!/bin/sh\nexit 0\n')
+                elif mutation == 'hook':
+                    (root / 'usr/bin/repowise-augment').unlink()
                 elif mutation == 'executable':
                     (root / 'usr/lib/repowise/bin/repowise').chmod(0o644)
                 elif mutation == 'interpreter':
                     (root / 'usr/lib/repowise/bin/repowise').write_text('#!/usr/bin/python\n')
-                elif mutation == 'dashboard':
-                    (root / 'usr/lib/repowise/web/server.js').unlink()
-                elif mutation == 'static':
-                    (root / 'usr/lib/repowise/web/.next/static/chunks/app.js').unlink()
-                else:
+                elif mutation == 'archive':
+                    (root / 'usr/lib/repowise/repowise-web.tar.gz').unlink()
+                elif mutation == 'license':
                     (root / 'usr/share/licenses/repowise/LICENSE').write_text('unrelated')
                 with self.assertRaises(ValueError):
                     CHECK.check_contents(root)
