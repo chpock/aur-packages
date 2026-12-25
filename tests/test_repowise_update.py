@@ -42,7 +42,10 @@ class RepowiseUpdateTests(unittest.TestCase):
             prepare_update(path, [wheel('any'), wheel('manylinux_2_17_aarch64'), selected],
                            f'Repowise.Grammars == {VERSION}; sys_platform == "linux"')
             srcinfo = subprocess.check_output(['makepkg', '--printsrcinfo'], cwd=path, text=True)
-            self.assertIn(f'pkgver = {TAG}', srcinfo)
+            self.assertIn(f'pkgver = {TAG}\n\tpkgrel = 1\n', srcinfo)
+            self.assertIn('depends = libgcc\n', srcinfo)
+            self.assertIn('depends = libstdc++\n', srcinfo)
+            self.assertNotIn('depends = gcc-libs\n', srcinfo)
             self.assertIn(f'source = {selected["url"]}', srcinfo)
             self.assertNotIn('repowise_grammars-0.1.0', srcinfo)
 
