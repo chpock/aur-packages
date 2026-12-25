@@ -6,9 +6,12 @@ on:
       pkgbase:
         required: true
         type: string
+      manual:
+        type: boolean
+        required: true
       publish:
         type: boolean
-        default: true
+        default: false
     secrets:
       AUR_SSH_PRIVATE_KEY:
         required: false
@@ -28,14 +31,17 @@ jobs:
       contents: read
     container: archlinux:base-devel
     outputs:
-      needs_publish: ${{ steps.prepare.outputs.needs_publish }}
+      action: ${{ steps.prepare.outputs.action }}
+      aur_head: ${{ steps.prepare.outputs.aur_head }}
+      recipe_sha256: ${{ steps.snapshot.outputs.recipe_sha256 }}
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - name: Install build tools
         run: |
-          pacman -Syu --noconfirm --needed git python python-packaging nvchecker pyalpm pacman-contrib namcap sudo
+          pacman -Syu --noconfirm --needed git python python-packaging nvchecker pyalpm pacman-contrib namcap
+          useradd -m preparer
+          useradd -m updater
           useradd -m builder
-          echo 'builder ALL=(root) NOPASSWD: /usr/bin/pacman' > /etc/sudoers.d/builder
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -44,28 +50,76 @@ jobs:
         id: prepare
         env:
           PKGBASE: ${{ inputs.pkgbase }}
+          MANUAL: ${{ inputs.manual }}
+          PUBLISH: ${{ inputs.publish }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          # Forward builder's result without changing ownership of runner metadata.
-          runuser -u builder -- env -u GITHUB_OUTPUT python automation/package.py prepare "$PKGBASE" --workdir /home/builder/build | tee -a "$GITHUB_OUTPUT"
-      - name: Build, lint, install, and check the package
-        if: steps.prepare.outputs.needs_publish == 'true'
+          # Git needs to fetch AUR objects and split history, not edit the checkout.
+          chown -R root:root "$GITHUB_WORKSPACE"
+          chmod -R go-w "$GITHUB_WORKSPACE"
+          chown -R preparer:preparer "$GITHUB_WORKSPACE/.git"
+          runuser -u preparer -- git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          args=()
+          if [[ $MANUAL == true ]]; then
+            args+=(--manual)
+            if [[ $PUBLISH != true ]]; then args+=(--check-only); fi
+          fi
+          # Keep runner metadata owned by the runner. Recipe stdout is not a decision.
+          result=/home/preparer/decision
+          runuser -u preparer -- env GITHUB_OUTPUT="$result" python automation/package.py prepare "$PKGBASE" \
+            --workdir /home/preparer/build --defer-checksums "${args[@]}"
+          mapfile -t fields < "$result"
+          [[ ${#fields[@]} =~ ^[23]$ && ${fields[0]} =~ ^action=(skip|check|publish|import|blocked)$ ]]
+          [[ ${fields[1]} =~ ^aur_head=(empty|unchecked|[a-f0-9]{40})$ ]]
+          if (( ${#fields[@]} == 3 )); then
+            [[ ${fields[0]} == action=publish && $MANUAL == false && ${fields[2]} =~ ^version=[a-zA-Z0-9][a-zA-Z0-9._+~]*$ ]]
+          fi
+          printf '%s\n' "${fields[@]}" >> "$GITHUB_OUTPUT"
+      - name: Refresh generated release metadata without access to the decision or lookup token
+        if: steps.prepare.outputs.version != ''
         env:
           PKGBASE: ${{ inputs.pkgbase }}
-        run: runuser -u builder -- bash automation/validate.sh "$PKGBASE" /home/builder/build
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          mv /home/preparer/build /home/updater/update
+          chown -R updater:updater /home/updater/update
+          runuser -u updater -- env -i HOME=/home/updater PATH=/usr/bin LANG=C.UTF-8 \
+            python automation/package.py refresh "$PKGBASE" "$VERSION" --workdir /home/updater/update
+          mv /home/updater/update /home/preparer/build
+      - name: Freeze the selected recipe before evaluating it as builder
+        id: snapshot
+        if: steps.prepare.outputs.action != 'skip'
+        run: |
+          mkdir /opt/checked
+          tar --owner=0 --group=0 --mode=go-w -cf /opt/checked/recipe.tar -C /home/preparer/build recipe
+          digest=$(sha256sum /opt/checked/recipe.tar)
+          echo "recipe_sha256=${digest%% *}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: upload
-        if: steps.prepare.outputs.needs_publish == 'true'
+        if: steps.prepare.outputs.action != 'skip'
         with:
           name: package-${{ inputs.pkgbase }}
-          path: /home/builder/build/recipe.tar
+          path: /opt/checked/recipe.tar
           if-no-files-found: error
           retention-days: 14
+      - name: Build, lint, install, and check the package
+        if: steps.prepare.outputs.action != 'skip'
+        env:
+          PKGBASE: ${{ inputs.pkgbase }}
+        run: |
+          tar -xf /opt/checked/recipe.tar -C /opt/checked --no-same-owner
+          bash automation/validate.sh "$PKGBASE" /home/builder/build --ci
+      - name: Refuse stale manual publication after checking the selected recipe
+        if: inputs.publish && steps.prepare.outputs.action == 'blocked'
+        run: |
+          echo 'Manual publication blocked. See the synchronization error in the preparation step.' >&2
+          exit 1
 
   publish:
     needs: build
-    if: inputs.publish && needs.build.outputs.needs_publish == 'true'
+    if: >-
+      inputs.publish && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (needs.build.outputs.action == 'publish' || (!inputs.manual && needs.build.outputs.action == 'import'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -85,12 +139,18 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.artifact_id }}
           path: ${{ runner.temp }}/package
           merge-multiple: true
-      - name: Publish checked files to GitHub and AUR
+      - name: Publish to AUR first or recover GitHub from AUR
         env:
           PKGBASE: ${{ inputs.pkgbase }}
+          MANUAL: ${{ inputs.manual }}
+          EXPECTED_AUR: ${{ needs.build.outputs.aur_head }}
+          RECIPE_SHA256: ${{ needs.build.outputs.recipe_sha256 }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
         run: |
+          archive="$RUNNER_TEMP/package/recipe.tar"
+          [[ $RECIPE_SHA256 =~ ^[a-f0-9]{64}$ ]]
+          printf '%s  %s\n' "$RECIPE_SHA256" "$archive" | sha256sum --check --strict
           [[ -n "$AUR_SSH_PRIVATE_KEY" ]] || { echo 'AUR_SSH_PRIVATE_KEY is required for publication' >&2; exit 1; }
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           umask 077
@@ -99,4 +159,7 @@ jobs:
           printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > "$key"
           unset AUR_SSH_PRIVATE_KEY
           export GIT_SSH_COMMAND="ssh -i '$key' -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$GITHUB_WORKSPACE/automation/aur_known_hosts'"
-          python automation/package.py publish "$PKGBASE" --archive "$RUNNER_TEMP/package/recipe.tar" --branch "$DEFAULT_BRANCH"
+          args=()
+          if [[ $MANUAL == true ]]; then args+=(--manual); fi
+          python automation/package.py publish "$PKGBASE" --archive "$archive" --branch "$DEFAULT_BRANCH" \
+            --expected-aur "$EXPECTED_AUR" "${args[@]}"

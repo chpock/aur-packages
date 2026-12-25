@@ -26,12 +26,12 @@ def check_web_contents(bundle):
         raise ValueError('Dashboard static assets are missing')
 
 
-def check_contents(root):
+def check_contents(root, wrapper_source=WRAPPER_SOURCE):
     root = Path(root).resolve()
     wrapper = root / 'usr/bin/repowise'
     if not wrapper.is_file() or wrapper.is_symlink() or not os.access(wrapper, os.X_OK):
         raise ValueError('Invalid system wrapper: repowise')
-    if wrapper.read_bytes() != WRAPPER_SOURCE.read_bytes():
+    if wrapper.read_bytes() != wrapper_source.read_bytes():
         raise ValueError('Packaged repowise wrapper differs from the recipe')
     for command in COMMANDS:
         launcher = root / 'usr/bin' / command
@@ -59,11 +59,11 @@ def check_contents(root):
     return python
 
 
-def check(archive):
+def check(archive, recipe):
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         subprocess.run(['bsdtar', '-xf', str(Path(archive).resolve()), '-C', str(root)], check=True)
-        python = check_contents(root)
+        python = check_contents(root, Path(recipe) / 'repowise-launcher')
         home = root / 'home'
         home.mkdir()
         environment = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / '.cache'),
@@ -87,6 +87,6 @@ sharp({create:{width:1,height:1,channels:3,background:'red'}}).png().toBuffer()
 
 if __name__ == '__main__':
     try:
-        check(sys.argv[1])
+        check(sys.argv[1], sys.argv[2])
     except (ValueError, OSError, tarfile.TarError, subprocess.CalledProcessError) as error:
         raise SystemExit(str(error)) from error

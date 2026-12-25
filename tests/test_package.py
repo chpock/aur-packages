@@ -128,10 +128,12 @@ class PackageFixture(unittest.TestCase):
         git(repo, "config", "user.email", "maintainer@example.invalid")
         git(repo, "config", "core.hooksPath", "/dev/null")
 
-    def prepare(self):
+    def prepare(self, *, manual=False):
         if self.work.exists():
             shutil.rmtree(self.work)
-        return package.prepare(self.build, "demo", self.work, str(self.aur))
+        self.manual = manual
+        self.result = package.prepare(self.build, "demo", self.work, str(self.aur), manual=manual)
+        return self.result.action != "skip"
 
     def pack_recipe(self):
         with tarfile.open(self.archive, "w") as archive:
@@ -139,10 +141,260 @@ class PackageFixture(unittest.TestCase):
 
     def publish(self):
         self.pack_recipe()
-        return package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root))
+        return self.send_archive()
+
+    def send_archive(self):
+        return package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root),
+                               expected_aur=self.result.aur_head, manual=self.manual)
+
+    def change_recipe(self, repo, release):
+        directory = repo / "demo" if repo == self.build else repo
+        recipe = directory / "PKGBUILD"
+        recipe.write_text(recipe.read_text().replace("pkgrel=4", f"pkgrel={release}"))
+        (directory / ".SRCINFO").write_text(package.run(["makepkg", "--printsrcinfo"], directory) + "\n")
+        self.identity(repo)
+        git(repo, "add", ".")
+        git(repo, "commit", "-m", "packaging fix")
+        if repo == self.build:
+            git(repo, "push", "origin", "HEAD:main")
+            self.fresh_checkout()
+        else:
+            git(repo, "push", self.aur, "master")
 
 
 class PublicationTests(PackageFixture):
+    def test_manual_revision_waits_for_dispatch_then_upgrades_to_release_one(self):
+        self.change_recipe(self.build, "5")
+        canonical = git(self.origin, "rev-parse", "main")
+        with patch.object(package, "detect_version", side_effect=AssertionError("unexpected lookup")):
+            self.assertFalse(self.prepare())
+            self.assertTrue(self.prepare(manual=True))
+            self.assertEqual(self.result.action, "publish")
+            self.assertEqual((self.recipe / "PKGBUILD").read_bytes(), (self.build / "demo/PKGBUILD").read_bytes())
+            hook = self.reject_push(self.aur)
+            with self.assertRaises(subprocess.CalledProcessError):
+                self.publish()
+            self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
+            self.assertIn("pkgrel=4", git(self.aur, "show", "master:PKGBUILD"))
+            hook.unlink()
+            self.fresh_checkout()
+            self.prepare(manual=True)
+            self.publish()
+            self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
+            self.assertIn("pkgrel=5", git(self.aur, "show", "master:PKGBUILD"))
+            self.assertEqual(git(self.aur, "rev-parse", "master"), git(self.build, "subtree", "split", "--prefix=demo"))
+            self.assertTrue(self.prepare(manual=True))
+            self.assertEqual(self.result.action, "check")
+        self.assertTrue(self.prepare())
+        self.assertIn("pkgver = 1.1\n\tpkgrel = 1", (self.recipe / ".SRCINFO").read_text())
+
+    def test_equal_upstream_skips_but_manual_always_builds_the_committed_recipe(self):
+        with patch.object(package, "detect_version", return_value="1.0"):
+            self.assertFalse(self.prepare())
+        with patch.object(package, "detect_version", side_effect=AssertionError("upstream unreachable")):
+            self.assertTrue(self.prepare(manual=True))
+        self.assertEqual(self.result.action, "check")
+        self.assertEqual((self.recipe / ".SRCINFO").read_bytes(), (self.build / "demo/.SRCINFO").read_bytes())
+        self.assertEqual((self.recipe / "PKGBUILD").read_bytes(), (self.build / "demo/PKGBUILD").read_bytes())
+
+    def test_manual_validation_is_local_even_if_aur_is_unreachable(self):
+        with patch.object(package, 'aur_tip', side_effect=AssertionError('no AUR needed')):
+            result = package.prepare(self.build, 'demo', self.work, manual=True, check_only=True)
+        self.assertEqual(result.action, 'check')
+        self.assertEqual((self.recipe / 'PKGBUILD').read_bytes(), (self.build / 'demo/PKGBUILD').read_bytes())
+
+    def test_import_does_not_execute_recipe_during_preparation(self):
+        marker = self.root / 'executed'
+        with (self.upstream / 'PKGBUILD').open('a') as recipe:
+            recipe.write(f'\nprintf "%s" "${{GITHUB_TOKEN-unset}}" > {marker}\n')
+        git(self.upstream, 'commit', '-am', 'record recipe evaluation')
+        git(self.upstream, 'push', self.aur, 'master')
+        with patch.dict(os.environ, GITHUB_TOKEN='read-token'):
+            self.prepare()
+        self.assertEqual(self.result.action, 'import')
+        self.assertFalse(marker.exists())
+
+    def test_ci_seals_the_decision_before_evaluating_a_previously_imported_recipe(self):
+        marker = self.root / "evaluated"
+        with (self.upstream / "PKGBUILD").open("a") as recipe:
+            recipe.write(f'\nprintf "%s" "${{GITHUB_OUTPUT-unset}}" > {marker}\n')
+        git(self.upstream, "commit", "-am", "same-version packaging fix")
+        git(self.upstream, "push", self.aur, "master")
+        self.prepare()
+        self.publish()
+        self.fresh_checkout()
+        shutil.rmtree(self.work)
+        output = self.root / "decision"
+        with chdir(self.build), patch.dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_TOKEN="read-token"), \
+                patch.object(sys, "argv", ["package.py", "prepare", "demo", "--defer-checksums",
+                                          "--workdir", str(self.work), "--aur-url", str(self.aur)]):
+            package.main()
+        self.assertFalse(marker.exists())
+        decision = output.read_text()
+        self.assertIn("action=publish\n", decision)
+        self.assertIn("version=1.1\n", decision)
+        with chdir(self.build), patch.object(sys, "argv", ["package.py", "refresh", "demo", "1.1",
+                                                         "--workdir", str(self.work)]):
+            package.main()
+        self.assertEqual(marker.read_text(), "unset")
+        self.assertEqual(output.read_text(), decision)
+        self.assertIn("pkgver = 1.1\n\tpkgrel = 1", (self.recipe / ".SRCINFO").read_text())
+
+    def test_scheduled_update_does_not_pass_the_lookup_token_to_recipe_commands(self):
+        marker = self.root / "evaluations"
+        with (self.build / "demo/PKGBUILD").open("a") as recipe:
+            recipe.write(f'\nprintf "%s\\n" "${{GITHUB_TOKEN-unset}}" >> {marker}\n')
+        with patch.dict(os.environ, GITHUB_TOKEN="read-token"):
+            self.prepare()
+        evaluations = marker.read_text().splitlines()
+        self.assertTrue(evaluations)
+        self.assertEqual(set(evaluations), {"unset"})
+
+    def test_manual_revision_cannot_downgrade_aur(self):
+        self.change_recipe(self.build, "3")
+        self.assertTrue(self.prepare(manual=True))
+        self.assertEqual(self.result.action, "blocked")
+        self.pack_recipe()
+        published = git(self.aur, "rev-parse", "master")
+        with self.assertRaisesRegex(ValueError, "older than AUR"):
+            package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root),
+                            expected_aur=published, manual=True)
+        self.assertEqual(git(self.aur, "rev-parse", "master"), published)
+
+    def test_import_same_version_manual_aur_change_without_upstream_or_republication(self):
+        (self.upstream / "payload").write_text("co-maintainer fix\n")
+        git(self.upstream, "commit", "-am", "correct payload without a version change")
+        git(self.upstream, "push", self.aur, "master")
+        tip = git(self.aur, "rev-parse", "master")
+        with patch.object(package, "detect_version", side_effect=AssertionError("upgrade must wait")):
+            self.assertTrue(self.prepare())
+        self.assertEqual(self.result.action, "import")
+        self.assertEqual((self.recipe / "payload").read_text(), "co-maintainer fix\n")
+        self.reject_push(self.aur)
+        self.publish()
+        self.assertEqual(git(self.origin, "show", "main:demo/payload"), "co-maintainer fix")
+        self.assertEqual(git(self.aur, "rev-parse", "master"), tip)
+        self.fresh_checkout()
+        self.assertEqual(git(self.build, "subtree", "split", "--prefix=demo"), tip)
+
+    def test_aur_only_packaging_fix_is_imported_before_available_upgrade(self):
+        self.change_recipe(self.upstream, "5")
+        tip = git(self.aur, "rev-parse", "master")
+        with patch.object(package, "detect_version", side_effect=AssertionError("upgrade must wait")):
+            self.assertTrue(self.prepare())
+            self.assertEqual(self.result.action, "import")
+            self.assertIn("pkgrel=5", (self.recipe / "PKGBUILD").read_text())
+            self.publish()
+        self.fresh_checkout()
+        self.assertEqual(git(self.build, "subtree", "split", "--prefix=demo"), tip)
+        self.assertTrue(self.prepare())
+        self.assertIn("pkgver = 1.1\n\tpkgrel = 1", (self.recipe / ".SRCINFO").read_text())
+        self.publish()
+        self.assertEqual(git(self.aur, "merge-base", "master", tip), tip)
+
+    def test_import_preserves_history_even_if_aur_reverted_the_change(self):
+        (self.upstream / "payload").write_text("reverted fix\n")
+        git(self.upstream, "commit", "-am", "provisional fix")
+        git(self.upstream, "revert", "--no-edit", "HEAD")
+        git(self.upstream, "push", self.aur, "master")
+        self.prepare()
+        self.assertEqual(self.result.action, "import")
+        self.publish()
+        self.fresh_checkout()
+        self.assertEqual(git(self.build, "subtree", "split", "--prefix=demo"), git(self.aur, "rev-parse", "master"))
+
+    def test_manual_check_of_older_main_cannot_publish_over_aur(self):
+        self.change_recipe(self.upstream, "5")
+        self.assertTrue(self.prepare(manual=True))
+        self.assertEqual(self.result.action, "blocked")
+        self.assertIn("pkgrel=4", (self.recipe / "PKGBUILD").read_text())
+        with self.assertRaisesRegex(ValueError, "Manual publication"):
+            package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root),
+                            expected_aur=git(self.aur, "rev-parse", "master"), manual=True)
+
+    def test_unrelated_changes_to_the_same_package_require_manual_reconciliation(self):
+        self.change_recipe(self.build, "5")
+        self.change_recipe(self.upstream, "6")
+        with self.assertRaisesRegex(ValueError, "Divergent history.*demo"):
+            self.prepare()
+
+    def test_stale_aur_import_rejected_even_if_tree_did_not_change(self):
+        self.change_recipe(self.upstream, "5")
+        self.prepare()
+        git(self.upstream, "commit", "--allow-empty", "-m", "mark new maintainer")
+        git(self.upstream, "push", self.aur, "master")
+        canonical = git(self.origin, "rev-parse", "main")
+        with self.assertRaisesRegex(ValueError, "AUR.*changed"):
+            self.publish()
+        self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
+
+    def test_import_must_be_the_exact_checked_aur_tree(self):
+        self.change_recipe(self.upstream, "5")
+        self.prepare()
+        (self.recipe / "payload").write_text("not from the imported commit\n")
+        before = git(self.origin, "rev-parse", "main")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            self.publish()
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+
+    def test_manual_publication_cannot_substitute_a_different_recipe(self):
+        self.change_recipe(self.build, "5")
+        self.prepare(manual=True)
+        (self.recipe / "payload").write_text("not in main\n")
+        before = git(self.aur, "rev-parse", "master")
+        with self.assertRaisesRegex(ValueError, "Manual publication"):
+            self.publish()
+        self.assertEqual(git(self.aur, "rev-parse", "master"), before)
+
+    def test_manual_change_after_first_fetch_stops_before_aur_write(self):
+        self.change_recipe(self.build, '5')
+        self.prepare(manual=True)
+        before = git(self.aur, 'rev-parse', 'master')
+        checked = git(self.origin, "rev-parse", "main")
+        original = package.package_tip
+
+        def advance_main(repo, pkgbase):
+            exported = original(repo, pkgbase)
+            if git(self.origin, "rev-parse", "main") == checked:
+                (self.build / "demo/payload").write_text("later correction\n")
+                self.identity(self.build)
+                git(self.build, "commit", "-am", "correct the checked recipe")
+                git(self.build, "push", "origin", "HEAD:main")
+            return exported
+
+        with patch.object(package, 'package_tip', side_effect=advance_main):
+            with self.assertRaisesRegex(ValueError, 'changed after preparation'):
+                self.publish()
+        self.assertEqual(git(self.aur, 'rev-parse', 'master'), before)
+
+    def test_aur_advances_while_import_is_being_merged(self):
+        self.change_recipe(self.upstream, '5')
+        self.prepare()
+        before = git(self.origin, 'rev-parse', 'main')
+        original = package.git
+
+        def advance_aur(repo, *args):
+            result = original(repo, *args)
+            if 'subtree' in args and 'merge' in args:
+                (self.upstream / 'payload').write_text('later correction\n')
+                git(self.upstream, 'commit', '-am', 'correct imported recipe')
+                git(self.upstream, 'push', self.aur, 'master')
+            return result
+
+        with patch.object(package, 'git', side_effect=advance_aur):
+            with self.assertRaisesRegex(ValueError, 'AUR.*changed'):
+                self.publish()
+        self.assertEqual(git(self.origin, 'rev-parse', 'main'), before)
+
+    def test_aur_symlink_outside_recipe_never_reaches_the_builder(self):
+        (self.upstream / "outside").symlink_to("../target")
+        git(self.upstream, "add", "outside")
+        git(self.upstream, "commit", "-m", "unsafe helper")
+        git(self.upstream, "push", self.aur, "master")
+        with self.assertRaises(tarfile.FilterError):
+            self.prepare()
+        self.assertFalse(self.archive.exists())
+
     def test_preparation_changes_only_the_build_directory(self):
         original = (self.build / "demo/PKGBUILD").read_bytes()
         self.assertTrue(self.prepare())
@@ -164,21 +416,77 @@ class PublicationTests(PackageFixture):
         self.assertEqual(git(self.aur, "log", "-1", "--format=%an <%ae>"),
                          "Kostiantyn Kushnir <chpock@gmail.com>")
 
-    def test_failed_aur_push_retries_without_new_release_or_duplicate_commit(self):
-        self.prepare()
-        hook = self.aur / "hooks/pre-receive"
+    def reject_push(self, remote):
+        hook = remote / "hooks/pre-receive"
         hook.write_text("#!/bin/sh\nexit 1\n")
         hook.chmod(0o755)
+        return hook
+
+    def fresh_checkout(self):
+        for directory in (self.repo, self.build):
+            shutil.rmtree(directory)
+            git(self.root, "clone", self.origin, directory)
+        self.identity(self.repo)
+
+    def test_github_rejection_recovers_aur_history_before_the_next_release(self):
+        canonical = git(self.origin, "rev-parse", "main")
+        self.prepare()
+        hook = self.reject_push(self.origin)
         with self.assertRaises(subprocess.CalledProcessError):
             self.publish()
-        canonical = git(self.origin, "rev-parse", "main")
+        self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
+        self.assertIn("pkgver=1.1", git(self.aur, "show", "master:PKGBUILD"))
+        published = git(self.aur, "rev-parse", "master")
         hook.unlink()
-        git(self.build, "fetch", "origin")
-        git(self.build, "reset", "--hard", "origin/main")
+
+        self.fresh_checkout()
+        self.assertTrue(self.prepare())
+        self.assertEqual(self.result.action, "import")
+        self.assertEqual((self.recipe / "PKGBUILD").read_text().strip(), git(self.aur, "show", "master:PKGBUILD"))
+        self.reject_push(self.aur)
+        self.publish()
+        self.assertEqual(git(self.aur, "rev-parse", "master"), published)
+        self.fresh_checkout()
+        self.assertEqual(git(self.build, "subtree", "split", "--prefix=demo"), published)
+        self.assertFalse(self.prepare())
+        (self.build / "automation/packages/demo/nvchecker.toml").write_text(
+            '[demo]\nsource = "cmd"\ncmd = "printf 1.2"\n')
+        self.assertTrue(self.prepare())
+        (self.aur / "hooks/pre-receive").unlink()
+        self.publish()
+        self.assertEqual(git(self.aur, "merge-base", "master", published), published)
+        self.assertIn("pkgver=1.2", git(self.aur, "show", "master:PKGBUILD"))
+
+    def test_lost_aur_response_is_confirmed_by_exact_exported_commit(self):
+        self.prepare()
+        real_run = package.run
+        pushes = []
+
+        def lose_reply(args, *positional, **kwargs):
+            output = real_run(args, *positional, **kwargs)
+            if args[0] == "aurpublish":
+                pushes.append(git(self.aur, "rev-parse", "master"))
+                raise subprocess.CalledProcessError(1, args)
+            return output
+
+        with patch.object(package, "run", side_effect=lose_reply):
+            self.publish()
+        self.fresh_checkout()
+        self.assertEqual(pushes, [git(self.build, "subtree", "split", "--prefix=demo")])
+        self.assertFalse(self.prepare())
+
+    def test_failed_aur_push_does_not_update_github(self):
+        canonical = git(self.origin, "rev-parse", "main")
+        self.prepare()
+        hook = self.reject_push(self.aur)
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.publish()
+        self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
+        hook.unlink()
+        self.fresh_checkout()
         self.assertTrue(self.prepare())
         self.publish()
-        self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
-        self.assertFalse(self.prepare())
+        self.assertIn("pkgver=1.1", git(self.aur, "show", "master:PKGBUILD"))
 
     def test_initial_publication_to_an_empty_aur_repository(self):
         shutil.rmtree(self.aur)
@@ -199,13 +507,27 @@ class PublicationTests(PackageFixture):
         git(self.repo, "remote", "add", "origin", self.origin)
         self.build = self.root / "new-checkout"
         git(self.root, "clone", self.origin, self.build)
-        self.assertTrue(self.prepare())
+        self.assertFalse(self.prepare())
+        self.assertTrue(self.prepare(manual=True))
         canonical = git(self.origin, "rev-parse", "main")
         self.publish()
         self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
         self.assertEqual(git(self.aur, "rev-parse", "master^{tree}"),
                          git(self.origin, "rev-parse", "main:demo"))
         self.assertFalse(self.prepare())
+
+        # The first export had no subtree import. A later co-maintainer
+        # update must still be fast-forwardable from a fresh clone.
+        self.upstream = self.root / "maintainer"
+        git(self.root, "clone", self.aur, self.upstream)
+        self.identity(self.upstream)
+        self.change_recipe(self.upstream, "5")
+        self.fresh_checkout()
+        self.assertTrue(self.prepare())
+        self.assertEqual(self.result.action, "import")
+        self.publish()
+        self.fresh_checkout()
+        self.assertEqual(git(self.aur, "rev-parse", "master"), git(self.build, "subtree", "split", "--prefix=demo"))
 
     def test_missing_aur_repository_is_not_treated_as_unpublished(self):
         (self.build / "automation/packages/demo/nvchecker.toml").write_text(
@@ -230,9 +552,20 @@ class PublicationTests(PackageFixture):
         git(self.upstream, "commit", "-m", "co-maintainer change")
         git(self.upstream, "push", self.aur, "master")
         external = git(self.aur, "rev-parse", "master")
-        with self.assertRaises(subprocess.CalledProcessError):
+        with self.assertRaisesRegex(ValueError, "AUR.*changed"):
             self.publish()
         self.assertEqual(git(self.aur, "rev-parse", "master"), external)
+
+    def test_reverted_recipe_change_still_invalidates_checked_history(self):
+        self.prepare()
+        self.identity(self.build)
+        (self.build / "demo/payload").write_text("temporary change\n")
+        git(self.build, "commit", "-am", "change recipe")
+        git(self.build, "revert", "--no-edit", "HEAD")
+        git(self.build, "push", "origin", "HEAD:main")
+        with self.assertRaisesRegex(ValueError, "changed after preparation"):
+            self.publish()
+        self.assertEqual(git(self.aur, "rev-parse", "master"), self.result.aur_head)
 
     def test_other_package_changes_are_preserved(self):
         self.prepare()
@@ -244,6 +577,53 @@ class PublicationTests(PackageFixture):
         git(self.build, "push", "origin", "HEAD:main")
         self.publish()
         self.assertEqual(git(self.origin, "show", "main:other/PKGBUILD"), "other package")
+
+    def test_main_advances_during_export_before_scheduled_aur_write(self):
+        self.prepare()
+        split = package.package_tip
+        base = git(self.origin, "rev-parse", "main")
+
+        def advance_other_package(repo, pkgbase):
+            exported = split(repo, pkgbase)
+            if git(repo, "rev-parse", "HEAD") != base:
+                self.identity(self.build)
+                (self.build / "other").mkdir()
+                (self.build / "other/PKGBUILD").write_text("later update\n")
+                git(self.build, "add", "other")
+                git(self.build, "commit", "-m", "update another package during export")
+                git(self.build, "push", "origin", "HEAD:main")
+            return exported
+
+        with patch.object(package, "package_tip", side_effect=advance_other_package):
+            with self.assertRaisesRegex(ValueError, "main advanced"):
+                self.publish()
+        self.assertEqual(git(self.aur, "rev-parse", "master"), self.result.aur_head)
+        self.assertEqual(git(self.origin, "show", "main:other/PKGBUILD"), "later update")
+
+    def test_aur_advances_after_accepting_export_before_github_write(self):
+        self.prepare()
+        before = git(self.origin, "rev-parse", "main")
+        original = package.run
+
+        def correct_after_export(args, *positional, **kwargs):
+            output = original(args, *positional, **kwargs)
+            if args[0] == "aurpublish":
+                git(self.upstream, "pull", "--ff-only", self.aur, "master")
+                (self.upstream / "payload").write_text("later fix in AUR\n")
+                git(self.upstream, "commit", "-am", "correct newly published package")
+                git(self.upstream, "push", self.aur, "master")
+            return output
+
+        with patch.object(package, "run", side_effect=correct_after_export):
+            with self.assertRaisesRegex(ValueError, "AUR changed"):
+                self.publish()
+        self.assertEqual(git(self.origin, "rev-parse", "main"), before)
+        self.assertEqual(git(self.aur, "show", "master:payload"), "later fix in AUR")
+        self.fresh_checkout()
+        self.prepare()
+        self.assertEqual(self.result.action, "import")
+        self.publish()
+        self.assertEqual(git(self.origin, "show", "main:demo/payload"), "later fix in AUR")
 
     def test_changed_package_or_host_key_stops_stale_publication(self):
         self.prepare()
@@ -271,7 +651,7 @@ class PublicationTests(PackageFixture):
             member = tarfile.TarInfo("README")
             member.size = 8
             archive.addfile(member, io.BytesIO(b"unwanted"))
-        package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root))
+        self.send_archive()
         self.assertEqual(git(self.origin, "show", "main:README"), "canonical repository")
         listing = git(self.origin, "ls-tree", "-r", "main", "demo")
         self.assertIn("100755 blob", listing)
@@ -287,7 +667,7 @@ class PublicationTests(PackageFixture):
             member.size = 8
             archive.addfile(member, io.BytesIO(b"unwanted"))
         with self.assertRaises(tarfile.FilterError):
-            package.publish(self.repo, "demo", self.archive, "main", str(self.aur_root))
+            self.send_archive()
         self.assertEqual(git(self.origin, "rev-parse", "main"), canonical)
         self.assertEqual(git(self.aur, "rev-parse", "master"), aur)
 
@@ -313,11 +693,19 @@ class PublicationTests(PackageFixture):
     def test_unreadable_updated_file_is_not_treated_as_a_normal_difference(self):
         updater = self.build / "automation/packages/demo/update"
         updater.write_text(
-            '#!/bin/sh\nsed -i "s/pkgver=1.0/pkgver=$2/" "$1/PKGBUILD"\nchmod 000 "$1/obsolete"\n')
+            '#!/bin/sh\nsed -i "s/pkgver=1.0/pkgver=$2/; s/pkgrel=4/pkgrel=1/" "$1/PKGBUILD"\n'
+            'chmod 000 "$1/obsolete"\n')
         updater.chmod(0o755)
         with self.assertRaises(subprocess.CalledProcessError):
             self.prepare()
         self.assertIn("pkgver=1.0", (self.build / "demo/PKGBUILD").read_text())
+
+    def test_custom_updater_must_reset_the_packaging_revision(self):
+        updater = self.build / "automation/packages/demo/update"
+        updater.write_text('#!/bin/sh\nsed -i "s/pkgver=1.0/pkgver=$2/" "$1/PKGBUILD"\n')
+        updater.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "1.1-1"):
+            self.prepare()
 
     def test_successful_updater_with_wrong_version_is_rejected(self):
         updater = self.build / "automation/packages/demo/update"
@@ -341,12 +729,14 @@ class PublicationTests(PackageFixture):
     def test_cli_prepares_and_publishes_with_github_outputs(self):
         output = self.root / "github-output"
         with chdir(self.build), patch.dict(os.environ, {"GITHUB_OUTPUT": str(output), "GITHUB_TOKEN": "test-read-only"}), \
-                patch.object(sys, "argv", ["package.py", "prepare", "demo", "--workdir", str(self.work)]):
+                patch.object(sys, "argv", ["package.py", "prepare", "demo", "--workdir", str(self.work),
+                                          "--aur-url", str(self.aur)]):
             package.main()
-        self.assertEqual(output.read_text(), "needs_publish=true\n")
+        aur_head = git(self.aur, "rev-parse", "master")
+        self.assertEqual(output.read_text(), f"action=publish\naur_head={aur_head}\n")
         self.pack_recipe()
         with chdir(self.repo), patch.object(sys, "argv", ["package.py", "publish", "demo", "--archive", str(self.archive),
-                                                          "--aur-url", str(self.aur_root)]):
+                                                          "--aur-url", str(self.aur_root), "--expected-aur", aur_head]):
             package.main()
         self.assertIn("pkgver=1.1", git(self.aur, "show", "master:PKGBUILD"))
 
@@ -381,11 +771,22 @@ class ValidationTests(PackageFixture):
         return subprocess.run(["bash", str(ROOT / "automation/validate.sh"), "demo", str(self.work)],
                               cwd=self.build, text=True, capture_output=True, env=dict(self.env, **environment))
 
+    def test_manual_run_rejects_stale_committed_metadata_without_rewriting_it(self):
+        recipe = self.build / 'demo/PKGBUILD'
+        recipe.write_text(recipe.read_text().replace('pkgrel=4', 'pkgrel=5'))
+        self.prepare(manual=True)
+        result = self.validate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SRCINFO', result.stdout + result.stderr)
+        self.assertIn('pkgrel = 4', (self.recipe / '.SRCINFO').read_text())
+        self.assertFalse(self.log.exists())
+
     def test_regular_build_checks_ready_files_and_keeps_build_outputs_separate(self):
         self.prepare()
         checker = self.build / "automation/packages/demo/check.py"
         checker.write_text("import sys\nfrom pathlib import Path\n"
                            "archive = Path(sys.argv[1])\nassert archive.is_file()\n"
+                           "assert 'pkgver=1.1' in (Path(sys.argv[2]) / 'PKGBUILD').read_text()\n"
                            "archive.with_suffix('.checked').write_text('checked')\n")
         result = self.validate()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

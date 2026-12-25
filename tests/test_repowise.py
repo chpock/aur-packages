@@ -136,6 +136,18 @@ class RepowiseArchiveTests(unittest.TestCase):
             self.payload(root)
             self.assertEqual(CHECK.check_contents(root), root / 'usr/lib/repowise/bin/python')
 
+    def test_wrapper_must_match_the_selected_recipe_not_the_checkout(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.payload(root)
+            wrapper = root / 'usr/bin/repowise'
+            source = root / 'repowise-launcher'
+            source.write_bytes(wrapper.read_bytes() + b'# AUR-only packaging fix\n')
+            with self.assertRaisesRegex(ValueError, 'differs'):
+                CHECK.check_contents(root, source)
+            wrapper.write_bytes(source.read_bytes())
+            self.assertEqual(CHECK.check_contents(root, source), root / 'usr/lib/repowise/bin/python')
+
     def test_missing_web_dependency_notice_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

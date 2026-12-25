@@ -21,14 +21,15 @@ support.
    Print only the normalized version on success; on failure, write the reason to stderr and exit nonzero.
    With nvchecker 2.22, the entire command must finish within 60 seconds.
 3. Copy an existing package workflow to `.github/workflows/another-package.yml`;
-   change its name, pkgbase, package paths, and schedule. The shared workflow
+   change its name, pkgbase, and schedule. The shared workflow
    does not need changing for an already-supported update method.
 4. For anything beyond literal `pkgver=` and `pkgrel=` assignments, add an
    executable `automation/packages/another-package/update`. It receives the
    recipe copy's directory and new version as arguments; failure stops the update.
    Common code regenerates checksums and `.SRCINFO` afterward.
 5. Optionally add `automation/packages/another-package/check.py`; it receives
-   each built archive. Use it for package-specific content or functional checks.
+   each built archive and the selected recipe directory, in that order.
+   Use it for package-specific content or functional checks.
 6. Add the package to the table in [README.md](README.md), add regression coverage,
    and run local checks and build validation before pushing the new workflow.
 
@@ -37,9 +38,27 @@ tests stay outside it. Review structural packaging changes normally rather than
 making them part of an automatic version bump. Do not use release-version bumps
 for VCS packages such as `-git`.
 
-Relevant pushes to `main` and scheduled runs publish automatically after checks.
-Pushing a new package workflow therefore enables its automation. Manual runs
-have a separate `publish` option, which is unchecked by default.
+## Choose a release mode
+
+Pushes and pull requests run CI, not package publication.
+Each package has a daily schedule and a **Run workflow** button in GitHub Actions.
+Both use the same build and installation checks.
+
+For a packaging fix without a new upstream release:
+
+1. Edit the package files, increase `pkgrel` in `PKGBUILD` (for example, `2` or `3`),
+   then run `makepkg --printsrcinfo > .SRCINFO` in the package directory.
+   Commit the recipe and metadata together on `main`.
+2. Select that package's workflow and run it on `main`.
+   Leave `publish` unchecked to build and validate without contacting AUR or writing to either repository.
+   Check `publish` to send the validated recipe to AUR.
+   Manual runs always build the committed recipe, even if already published.
+   They do not query upstream, run an updater, recalculate checksums, or change `pkgrel`.
+3. If GitHub is ahead of AUR, scheduled updates wait for manual publication.
+   This also applies to a new package with an empty AUR repository.
+   When the histories match, the schedule checks upstream and skips an unchanged version.
+   A new upstream release resets `pkgrel` to `1`.
+   An older upstream version stops the run rather than downgrading the package.
 
 ## Local checks
 
@@ -65,10 +84,14 @@ container**, as a non-root build user. It installs dependencies and the built
 packages there. The user needs a writable checkout and passwordless sudo permission
 for `/usr/bin/pacman`. The build directory must not already exist.
 
-From the repository root inside that container:
+From a clean checkout with full history inside that container, prepare the committed
+recipe with `--manual --check-only`. Omit both flags to simulate the scheduled decision.
+Run validation for every decision except `skip`.
+With `--manual` alone, `blocked` still permits a local check but prevents publication.
+Inspect the synchronization error before retrying.
 
 ```sh
-python automation/package.py prepare magic-context-dashboard-bin --workdir "$HOME/aur-build"
+python automation/package.py prepare magic-context-dashboard-bin --manual --check-only --workdir "$HOME/aur-build"
 bash automation/validate.sh magic-context-dashboard-bin "$HOME/aur-build"
 ```
 
@@ -76,6 +99,17 @@ Preparation changes only the recipe copy in the build directory. Source download
 build intermediates, and package archives are kept outside that recipe. Validation
 checks `.SRCINFO`, runs namcap on the recipe and archives, executes package-specific
 checks, installs the archives, and checks installed files with `pacman -Qkk`.
+
+In Actions, preparation records the decision, digest and artifact ID before validation.
+The artifact alone is not proof of a successful build. Publication also requires a successful build job.
+For manual runs and imports, preparation reads metadata without sourcing `PKGBUILD`.
+For scheduled upgrades, only the upstream lookup and repository updater run during preparation.
+The checksum refresh and metadata generation source `PKGBUILD` under a separate account
+without the API token or permission to change the publication decision.
+The build user cannot write the checkout or the archived recipe and has no sudo access.
+The container installs repository dependencies from `.SRCINFO` before the build.
+It installs the resulting package only after all archive checks pass.
+Installation can run package scripts as root inside the disposable container; never run it on the host.
 
 namcap `E:` findings stop the update even if namcap returns zero. Warnings remain
 in the log and should be reviewed, not automatically translated into dependency
@@ -85,11 +119,30 @@ The dashboard's GUI is not launched. Upstream signatures are not verified.
 
 ## Publication failures
 
-Publication updates GitHub before AUR. If AUR fails afterward, the next run retries
-AUR even without a new release; do not invent a version bump to trigger recovery.
-Changes to the same package or its automation require fresh validation. Divergent
-AUR history stops publication and needs manual reconciliation; it is never
-force-pushed or automatically merged without testing.
+The publisher checks the recipe and its automation against `main` again before exporting to AUR.
+If `main` advances while a generated commit is being prepared, rerun the update:
+even an unrelated commit would prevent GitHub from accepting that push.
+Before writing to GitHub, the publisher checks that AUR still points to the exact
+commit it imported or exported. If AUR advanced, validate its latest revision instead.
+The two writes cannot be atomic. If a concurrent edit creates divergent histories,
+reconcile them manually.
+For generated updates it sends the tested recipe to AUR **before** pushing to GitHub.
+If AUR rejects it, GitHub receives no generated commit.
+For a manual update the commit is already on `main`: retry the same manual publication
+after a temporary failure, without bumping `pkgrel` again.
+If you fix the recipe, start a new run on the new commit instead of rerunning the old one.
+
+If AUR accepts an update but GitHub fails, do not publish the same revision again.
+The next scheduled run compares the package's exported Git history (`git subtree split`)
+with AUR's `master` before checking for upstream releases.
+When only AUR advanced, it builds and validates the exact AUR recipe, imports its history
+into `main`, and stops. The following run checks for a new release.
+This also picks up changes made directly in AUR, even at the same `pkgver` and `pkgrel`.
+Do not squash the import: the next AUR push must preserve that ancestry.
+
+Failed validation leaves both repositories untouched.
+If the package changed independently on both sides, inspect the reported commits and
+file differences, reconcile manually and revalidate. Never force-push either history.
 
 ## Repowise runtime
 
